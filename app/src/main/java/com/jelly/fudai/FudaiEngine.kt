@@ -45,6 +45,7 @@ class FudaiEngine(
         fun getMinFudaiValue(): Int
         fun getUnfollowedRoomLimit(): Int
         fun getMaxLiveViewerCount(): Int
+        fun shouldLoopCurrentRoom(): Boolean
         fun shouldStartFromFollowing(): Boolean
         fun shouldAutoClaimPrize(): Boolean
         fun getPendingDrawDeadline(): Long
@@ -64,6 +65,7 @@ class FudaiEngine(
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private var loopCurrentRoom = false
     private var running = false
     private var cycleBusy = false
     private var state: FsmState = FsmState.INIT
@@ -179,6 +181,7 @@ class FudaiEngine(
             log.write("[自动流程] 请先打开抖音；本次未启动")
             return
         }
+        loopCurrentRoom = host.shouldLoopCurrentRoom()
         running = true
         automationMode = true
         host.onEngineStateChanged()
@@ -227,6 +230,13 @@ class FudaiEngine(
         currentDrawDeadlineMs = 0
         host.setPendingDrawDeadline(0)
         host.setPendingDrawParticipationConfirmed(false)
+        if (loopCurrentRoom) {
+            navigationBusy = false
+            state = FsmState.SCAN_FUDAI_ICON
+            log.write("[固定直播间] 已启动，请确保当前已进入目标直播间；等待同一房间连续开袋")
+            automaticScanOnce()
+            return
+        }
         state = FsmState.PAGE_CHECK_NAV
         log.write(if (switchedToLiveList) "[自动流程] 已启动：跳过关注页，直接进入直播列表" else "[自动流程] 已启动：先从关注列表进入直播间")
         inspectHomeAndNavigate()
@@ -669,6 +679,12 @@ class FudaiEngine(
     private var cachedFollowTabY = -1
 
     private fun inspectHomeAndNavigate() {
+        if (loopCurrentRoom && running && automationMode) {
+            log.write("[固定直播间] 已离开目标房间或需要重新导航，停止任务；请手动回到目标直播间后重新开始")
+            host.setAutomationWanted(false)
+            stop()
+            return
+        }
         val automated = automationMode
         if (!navigationBusy || state != FsmState.PAGE_CHECK_NAV ||
             (automated && !running)) return
@@ -1675,6 +1691,12 @@ class FudaiEngine(
     }
 
     private fun beginTerminalRecovery(reason: String) {
+        if (loopCurrentRoom) {
+            log.write("[固定直播间] $reason；停止任务，避免重启后进入其他直播间")
+            host.setAutomationWanted(false)
+            stop()
+            return
+        }
         if (selfRecovering || !running || !automationMode) return
         selfRecovering = true
         val recoveryEpoch = engineEpoch
@@ -2137,6 +2159,33 @@ class FudaiEngine(
             return
         }
         if (!running || !automationMode) return
+        if (loopCurrentRoom) {
+            switchBusy = true
+            val epoch = engineEpoch
+            log.write("[固定直播间] 留在当前房间，10秒后重新寻找下一轮福袋")
+            expectWorkflowDelay(10_000L)
+            handler.postDelayed({
+                if (isActive(epoch)) {
+                    switchBusy = false
+                    navigationBusy = false
+                    scanMisses = 0
+                    failedFudaiSlots.fill(0)
+                    lastAttemptedFudaiSlot = -1
+                    lastFudaiFoundAt = 0L
+                    currentBagParticipationClicked = false
+                    stayInRoomEvidenceSeen = false
+                    updateDrawDeadline(0L)
+                    detailCountdownConfirmed = false
+                    confirmedDrawSeconds = -1
+                    automaticTaskSteps = 0
+                    performedTaskActionInCurrentDetail = false
+                    resetTaskFaults()
+                    state = FsmState.SCAN_FUDAI_ICON
+                    automaticScanOnce()
+                }
+            }, 10_000L)
+            return
+        }
         failedFudaiSlots.fill(0)
         lastAttemptedFudaiSlot = -1
         if (!switchBusy) switchBusy = true

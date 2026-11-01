@@ -521,6 +521,9 @@ class FudaiAccessibilityService : AccessibilityService(), FudaiEngine.Host {
 
     override fun getMaxLiveViewerCount(): Int = maxLiveViewerCount
 
+    override fun shouldLoopCurrentRoom(): Boolean =
+        getSharedPreferences(SETTINGS, MODE_PRIVATE).getBoolean("loop_current_room", false)
+
     override fun shouldStartFromFollowing(): Boolean =
         getSharedPreferences(SETTINGS, MODE_PRIVATE).getBoolean("start_from_following", true)
 
@@ -1422,6 +1425,15 @@ class FudaiAccessibilityService : AccessibilityService(), FudaiEngine.Host {
             )
             isChecked = prefs.getBoolean("start_from_following", true)
         }
+        val loopCurrentRoom = CheckBox(this).apply {
+            text = "固定当前直播间循环抽奖（先手动进房，重新开始后生效）"
+            setTextColor(Color.rgb(255, 225, 155))
+            isChecked = prefs.getBoolean("loop_current_room", false)
+        }
+        startFromFollowing.isEnabled = !loopCurrentRoom.isChecked
+        loopCurrentRoom.setOnCheckedChangeListener { _, checked -> startFromFollowing.isEnabled = !checked }
+        runtimePage.addView(loopCurrentRoom)
+        runtimePage.addView(settingsHelp("固定模式不自动换房；等待下一轮福袋，筛选规则仍生效。离开直播间或异常时停止，请手动回房后重新开始。"))
         runtimePage.addView(startFromFollowing)
         val autoClaimPrize = CheckBox(this).apply {
             text = "中奖后自动领取奖品（仅限总额为 0 元）"
@@ -1578,6 +1590,7 @@ class FudaiAccessibilityService : AccessibilityService(), FudaiEngine.Host {
                 .putInt("min_fudai_value", minVal)
                 .putInt("unfollowed_room_limit", limit)
                 .putInt("max_live_viewer_count", viewers)
+                .putBoolean("loop_current_room", loopCurrentRoom.isChecked)
                 .putBoolean("start_from_following", startFromFollowing.isChecked)
                 .putBoolean("auto_claim_prize", autoClaimPrize.isChecked)
                 .putBoolean("email_enabled", emailEnabled.isChecked)
