@@ -73,9 +73,16 @@ class MainActivity : Activity() {
         updateStatus()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
-        updater.onResume()
+        val manual = intent.action == AppUpdater.ACTION_CHECK_UPDATE
+        if (manual) intent.action = null
+        updater.onResume(manual)
         if (isAccessibilityEnabled()) AccessibilityRecoveryService.start(this)
         if (::status.isInitialized) updateStatus()
     }

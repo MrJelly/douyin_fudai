@@ -24,8 +24,6 @@ internal class AppUpdater(private val activity: Activity, private val button: Bu
     private val pkg = activity.packageName
     private val installed = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
     private val current = installed.versionName.orEmpty()
-    private val repo = "MrJelly/douyin_fudai"
-    private val releases = "https://github.com/$repo/releases"
     private var resumed = false
     private var pending: (() -> Unit)? = null
     private var checked = false
@@ -33,11 +31,12 @@ internal class AppUpdater(private val activity: Activity, private val button: Bu
 
     init { button.setOnClickListener { checkUpdate(true) } }
 
-    fun onResume() {
+    fun onResume(manual: Boolean) {
         resumed = true
         val next = pending
         pending = null
         if (next != null) next()
+        else if (manual && button.isEnabled) checkUpdate(true)
         else if (!checked && System.currentTimeMillis() - prefs.getLong("lastCheck", 0) !in 0L until 86_400_000L) {
             checkUpdate(false)
         }
@@ -73,46 +72,20 @@ internal class AppUpdater(private val activity: Activity, private val button: Bu
         }
     }
 
-    private fun <T> read(url: String, block: (InputStream) -> T): T {
-        val conn = URL(url).openConnection() as HttpsURLConnection
-        try {
-            conn.connectTimeout = 10000
-            conn.readTimeout = 30000
-            conn.setRequestProperty("User-Agent", "Fudai-Android")
-            conn.useCaches = false
-            require(conn.responseCode == 200)
-            return conn.inputStream.use(block)
-        } finally {
-            conn.disconnect()
-        }
-    }
-
     private fun checkUpdate(manual: Boolean) {
         checked = true
         button.isEnabled = false
         button.text = "正在检查更新…"
         worker.execute {
             try {
-                val data = read("https://api.github.com/repos/$repo/releases/latest") {
-                    JSONObject(it.bufferedReader().readText())
-                }
-                val tag = data.getString("tag_name")
-                require(tag.matches(Regex("""v\d+\.\d+\.\d+""")))
-                val version = tag.drop(1)
+                val (version, url, size, digest) = latestRelease()
                 val newer = isNewer(version, current)
-                val assets = data.getJSONArray("assets")
-                val name = "douyin_fudai-$tag.apk"
-                val apk = (0 until assets.length()).map { assets.getJSONObject(it) }
-                    .single { it.getString("name") == name }
-                val size = apk.getLong("size")
                 val mb = size / 1048576
-                val digest = apk.optString("digest")
-                require(size in 1L..250_000_000L && digest.matches(Regex("sha256:[0-9a-f]{64}")))
                 finish {
                     prefs.edit().putLong("lastCheck", System.currentTimeMillis()).apply()
                     if (newer) {
-                        show("发现新版本 $tag", "当前版本 v$current\n下载大小约 $mb MB\n安装时会中断正在运行的任务。", "下载更新") {
-                            download(version, "$releases/download/$tag/$name", size, digest)
+                        show("发现新版本 v$version", "当前版本 v$current\n下载大小约 $mb MB\n安装时会中断正在运行的任务。", "下载更新") {
+                            download(version, url, size, digest)
                         }
                     } else if (manual) message("已是最新版本")
                 }
@@ -196,6 +169,43 @@ internal class AppUpdater(private val activity: Activity, private val button: Bu
     }
 
     companion object {
+        const val ACTION_CHECK_UPDATE = "com.jelly.fudai.CHECK_UPDATE"
+        private const val repo = "MrJelly/douyin_fudai"
+        private const val releases = "https://github.com/$repo/releases"
+
+        data class Release(val version: String, val url: String, val size: Long, val digest: String)
+
+        fun latestRelease(): Release {
+            val data = read("https://api.github.com/repos/$repo/releases/latest") {
+                JSONObject(it.bufferedReader().readText())
+            }
+            val tag = data.getString("tag_name")
+            require(tag.matches(Regex("""v\d+\.\d+\.\d+""")))
+            val version = tag.drop(1)
+            val assets = data.getJSONArray("assets")
+            val name = "douyin_fudai-$tag.apk"
+            val apk = (0 until assets.length()).map { assets.getJSONObject(it) }
+                .single { it.getString("name") == name }
+            val size = apk.getLong("size")
+            val digest = apk.optString("digest")
+            require(size in 1L..250_000_000L && digest.matches(Regex("sha256:[0-9a-f]{64}")))
+            return Release(version, "$releases/download/$tag/$name", size, digest)
+        }
+
+        private fun <T> read(url: String, block: (InputStream) -> T): T {
+            val conn = URL(url).openConnection() as HttpsURLConnection
+            try {
+                conn.connectTimeout = 10000
+                conn.readTimeout = 30000
+                conn.setRequestProperty("User-Agent", "Fudai-Android")
+                conn.useCaches = false
+                require(conn.responseCode == 200)
+                return conn.inputStream.use(block)
+            } finally {
+                conn.disconnect()
+            }
+        }
+
         fun isNewer(remote: String, local: String): Boolean {
             val a = remote.split('.').map(String::toInt)
             val b = local.substringBefore('-').split('.').map(String::toInt)

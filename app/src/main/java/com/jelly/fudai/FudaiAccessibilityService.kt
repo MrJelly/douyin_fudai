@@ -1513,14 +1513,20 @@ class FudaiAccessibilityService : AccessibilityService(), FudaiEngine.Host {
         val actionsRow = LinearLayout(this)
         actionsRow.gravity = Gravity.END or Gravity.CENTER_VERTICAL
         actionsRow.setPadding(0, dp(12), 0, 0)
+        val updateButton = barrageButton("检查更新", Color.rgb(39, 92, 113)).apply {
+            (layoutParams as LinearLayout.LayoutParams).weight = 1.4f
+            setPadding(dp(4), 0, dp(4), 0)
+        }
         val cancelButton = barrageButton("取消", Color.rgb(72, 91, 106))
         val saveButton = barrageButton("保存", Color.rgb(20, 158, 182))
+        actionsRow.addView(updateButton)
         actionsRow.addView(cancelButton)
         actionsRow.addView(saveButton)
         container.addView(actionsRow)
         container.background = panelBackground(248, 18)
         container.setPadding(dp(18), dp(18), dp(18), dp(18))
 
+        updateButton.setOnClickListener { checkSettingsUpdate(container, updateButton, settingsTitle) }
         cancelButton.setOnClickListener { removeSettingsDialog() }
         testEmailButton.setOnClickListener {
             val from = sender.text.toString().trim()
@@ -1615,6 +1621,47 @@ class FudaiAccessibilityService : AccessibilityService(), FudaiEngine.Host {
             settingsDialogView = null
             overlayDialogShowing = false
             log?.write("[悬浮窗] 面板打开失败：${error.javaClass.simpleName}，已清理状态，可重试")
+        }
+    }
+
+    private fun checkSettingsUpdate(container: View, button: Button, title: TextView) {
+        button.isEnabled = false
+        button.text = "检查中…"
+        val current = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        try {
+            backgroundExecutor.execute {
+                val result = runCatching {
+                    AppUpdater.latestRelease().version.takeIf { AppUpdater.isNewer(it, current) }
+                }
+                handler.post {
+                    if (settingsDialogView !== container) return@post
+                    button.isEnabled = true
+                    button.text = "检查更新"
+                    val newer = result.getOrNull()
+                    when {
+                        result.isFailure -> Toast.makeText(this, "检查更新失败，请稍后重试", Toast.LENGTH_LONG).show()
+                        newer == null -> Toast.makeText(this, "v$current 已是最新版本", Toast.LENGTH_SHORT).show()
+                        else -> {
+                            title.text = "设置 · 发现新版本 v$newer"
+                            button.text = "前往更新"
+                            button.setOnClickListener {
+                                try {
+                                    startActivity(Intent(this, MainActivity::class.java)
+                                        .setAction(AppUpdater.ACTION_CHECK_UPDATE)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                                    removeSettingsDialog()
+                                } catch (_: RuntimeException) {
+                                    Toast.makeText(this, "请打开助手首页检查更新", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            button.isEnabled = true
+            button.text = "检查更新"
+            Toast.makeText(this, "后台任务繁忙，请稍后重试", Toast.LENGTH_SHORT).show()
         }
     }
 
