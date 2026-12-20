@@ -85,6 +85,9 @@ class FudaiEngine(
     private var cachedDetailAction = ""
     private var cachedDetailActionX = -1
     private var cachedDetailActionY = -1
+    private var couponRetries = 0
+    private var shoppingDetail = false
+    private var shoppingRechecked = false
     private var cachedShoppingFanAction = false
     private var automaticTaskSteps = 0
     private var detailNoActionFrames = 0
@@ -176,6 +179,8 @@ class FudaiEngine(
     }
 
     fun startAutomationMode() {
+        shoppingRechecked = false
+        couponRetries = 0
         stop()
         if (!host.isDouyinForeground()) {
             log.write("[自动流程] 请先打开抖音；本次未启动")
@@ -272,17 +277,27 @@ class FudaiEngine(
             resetTaskFaults()
             val width = bitmap.width
             val height = bitmap.height
-            val bottomLeft = Bitmap.createBitmap(bitmap, 0, (height * 0.86).toInt(),
-                maxOf(1, (width * 0.28).toInt()),
-                maxOf(1, (height * 0.14).toInt()))
-            ocr.recognize(bottomLeft) { bottomResult ->
+            val scanTop = (height * 0.25).toInt()
+            val roomScan = Bitmap.createBitmap(bitmap, 0, scanTop, width, height - scanTop)
+            ocr.recognize(roomScan) { bottomResult ->
                 if (!isActive(epoch) || state != FsmState.SCAN_FUDAI_ICON || switchBusy) {
-                    bottomLeft.recycle()
+                    roomScan.recycle()
                     bitmap.recycle()
                     return@recognize
                 }
-                val bottomText = bottomResult.text.replace(Regex("\\s+"), "")
-                bottomLeft.recycle()
+                roomScan.recycle()
+                if (dismissCoupon(bottomResult, ::automaticScanOnce)) {
+                    bitmap.recycle()
+                    return@recognize
+                }
+                if (isCouponCard(bottomResult)) {
+                    bitmap.recycle()
+                    skipCurrentDetail("[领券弹窗] 连续关闭后仍遮挡，跳过本房")
+                    return@recognize
+                }
+                val bottomText = bottomResult.items.filter {
+                    it.bounds.centerX() < width * 0.28 && it.bounds.centerY() + scanTop > height * 0.86
+                }.joinToString("") { it.text.replace(" ", "") }
                 if (bottomText.contains("首页") || bottomText.contains("朋友")) {
                     bitmap.recycle()
                     scanMisses = 0
@@ -337,7 +352,7 @@ class FudaiEngine(
                     }
                 }
                 val participationStatus = fullTopText.contains("已参与") ||
-                    (currentDrawDeadlineMs > 0 && lastAutomaticAction.isNotEmpty() && fullTopText.contains("参与"))
+                    (!shoppingRechecked && currentDrawDeadlineMs > 0 && lastAutomaticAction.isNotEmpty() && fullTopText.contains("参与"))
                 if (participationStatus) {
                     topLeft.recycle()
                     bitmap.recycle()
@@ -447,6 +462,7 @@ class FudaiEngine(
                 bitmap.recycle()
                 scanMisses = 0
                 state = FsmState.OPEN_FUDAI_DETAIL
+                shoppingDetail = false
                 lastAutomaticAction = ""
                 cachedDetailAction = ""
                 cachedDetailActionX = -1
@@ -1095,7 +1111,8 @@ class FudaiEngine(
                 val opened = compactDetail.contains("超级福袋") || hasFuzzySuperBagTitle(result)
                 val diamondBag = isDiamondBag(text)
                 val redPacket = isRedPacket(text)
-                val couponPopup = isCouponPopup(text)
+                if (automated && dismissCoupon(result) { verifyFudaiDetail(attempt) }) return@recognize
+                val couponPopup = isCouponPopup(text) || isCouponCard(result)
                 when {
                     couponPopup && automationMode && running -> skipCurrentDetail("[规则排除] 识别到抖音支付/优惠券弹窗，关闭并切房")
                     redPacket && automationMode && running -> skipCurrentDetail("[规则排除] 识别到红包活动，不参与并切房")
@@ -1172,23 +1189,43 @@ class FudaiEngine(
             (normalized.contains("开心收下") && normalized.contains("券"))
     }
 
-    private fun isShoppingFanClubTask(text: String): Boolean {
-        val normalized = text.replace(Regex("\\s+"), "")
-        return normalized.contains("购物粉丝团") || normalized.contains("购物粉丝") ||
-            normalized.contains("加入购物") || normalized.contains("加人购物") ||
-            normalized.contains("店铺粉丝团")
+    private fun isCouponCard(result: OfflineOcr.Result): Boolean {
+        val labels = result.items.map { it.text.filterNot(Char::isWhitespace) }
+        return FudaiRules.couponPopup(labels.joinToString(""), labels)
+    }
+
+    private fun dismissCoupon(result: OfflineOcr.Result, resume: () -> Unit): Boolean {
+        if (!isCouponCard(result)) {
+            couponRetries = 0
+            return false
+        }
+        if (couponRetries >= 2) return false
+        couponRetries++
+        val epoch = engineEpoch
+        log.write("[领券弹窗] 返回关闭，重新检查当前页面（$couponRetries/2）")
+        host.back {
+            handler.postDelayed({ if (isActive(epoch) && !switchBusy) resume() }, 1000L)
+        }
+        return true
     }
 
     private fun handleAutomaticDetailAction(result: OfflineOcr.Result, offsetX: Int, offsetY: Int) {
         val all = result.text.replace(Regex("\\s+"), "")
+        if (dismissCoupon(result, ::automaticDetailActionScan)) return
+        if (isCouponCard(result) || isCouponPopup(all)) {
+            skipCurrentDetail("[领券弹窗] 仍有遮挡，停止本次任务")
+            return
+        }
         if (hasEndedDetailCountdown(result)) {
             leaveEndedDetail()
             return
         }
         val personal = all.replace(Regex("\\d+人已参与"), "")
         val taskStatus = personal.replace(Regex("完成.{0,4}抽取奖[品。.]?"), "")
-        val shoppingFanTask = isShoppingFanClubTask(all)
-        var hasPendingTask = taskStatus.contains("未达")
+        val shoppingFanTask = FudaiRules.shoppingTask(all)
+        shoppingDetail = shoppingDetail || shoppingFanTask
+        var hasPendingTask = taskStatus.contains("未达") || taskStatus.contains("未完成") ||
+            (shoppingDetail && taskStatus.contains("未关注"))
         var hasIncompleteProgress = false
         for (item in result.items) {
             val progress = TASK_PROGRESS.matcher(item.text.replace(" ", ""))
@@ -1218,13 +1255,31 @@ class FudaiEngine(
         val isFudai = all.contains("超级福袋") || all.contains("超级") || all.contains("级福袋") || all.contains("超级福") ||
             all.contains("福袋") || all.contains("福袋任务") || all.contains("福袋奖品") || all.contains("一键发表") ||
             all.contains("一键评论") || all.contains("发表评论") || all.contains("发送评论") || all.contains("已达成") ||
-            all.contains("未达成") || all.contains("请勿离开")
+            all.contains("未达成") || all.contains("请勿离开") || shoppingFanTask ||
+            (shoppingDetail && (all.contains("参与成功") || all.contains("等待开奖")))
         // A merchant may put ordinary promotional words in the required
         // comment text of a genuine super lucky bag. Those words
         // must never override the already-confirmed lucky-bag structure. The
         // incompatible reward type requested by the product rule is identified
         // by its actual reward keyword: diamonds.
         val isRedPacketOrDiamond = all.contains("钻石")
+        if (shoppingDetail && isRedPacketOrDiamond) {
+            skipCurrentDetail("[购物粉丝团] 识别到钻石要求，停止任务")
+            return
+        }
+        if (shoppingDetail && !isFudai) {
+            if (++detailNoActionFrames < 3) {
+                handler.postDelayed(::automaticDetailActionScan, 1000L)
+            } else if (shoppingRechecked) {
+                switchWithoutClosing("[购物粉丝团] 再次丢失详情，未确认参与，切房")
+            } else {
+                shoppingRechecked = true
+                log.write("[购物粉丝团] 详情消失，重新打开福袋核对参与状态")
+                state = FsmState.SCAN_FUDAI_ICON
+                handler.postDelayed(::automaticScanOnce, 800L)
+            }
+            return
+        }
         if (isRedPacketOrDiamond || !isFudai) {
             if (performedTaskActionInCurrentDetail) {
                 currentBagParticipationClicked = true
@@ -1242,7 +1297,7 @@ class FudaiEngine(
             all.contains("看播") || all.contains("去完成") || all.contains("开始观看") ||
             all.contains("未达成") || all.contains("已达成") || all.contains("一键发表") ||
             all.contains("一键评论") || all.contains("发表评论") || all.contains("发送评论") ||
-            all.contains("一键参与") || all.contains("参与抽奖") || all.contains("加入粉丝团")
+            all.contains("一键参与") || all.contains("参与抽奖") || all.contains("加入粉丝团") || shoppingFanTask || (shoppingDetail && all.contains("参与成功"))
         if (!detailVisible) {
             if (performedTaskActionInCurrentDetail || currentBagParticipationClicked) {
                 currentBagParticipationClicked = true
@@ -1263,7 +1318,7 @@ class FudaiEngine(
             if (selfRecovering) return
             detailCountdownMissFrames++
             if (detailCountdownMissFrames >= 6) {
-                if (performedTaskActionInCurrentDetail || currentBagParticipationClicked) {
+                if (!shoppingDetail && (performedTaskActionInCurrentDetail || currentBagParticipationClicked)) {
                     currentBagParticipationClicked = true
                     log.write("[开奖等待] 任务动作已执行但倒计时连续丢失，禁止直接切房；进入保守等待")
                     state = FsmState.SCAN_FUDAI_ICON
@@ -1279,8 +1334,11 @@ class FudaiEngine(
         detailCountdownMissFrames = 0
         val completionEvidence = taskStatus.contains("等待开奖") || taskStatus.contains("等开") ||
             taskStatus.contains("待开") || taskStatus.contains("已参与") || taskStatus.contains("参与成功")
-        if (!hasPendingTask && !hasIncompleteProgress && (personal.contains("已参") || personal.contains("已加") || personal.contains("成功") || completionEvidence ||
-                personal.contains("等待开奖"))) {
+        val completed = if (shoppingDetail) {
+            taskStatus.contains("等待开奖") || taskStatus.contains("参与成功") ||
+                (taskStatus.contains("已参与") && !taskStatus.contains("人已参与"))
+        } else completionEvidence || personal.contains("已参") || personal.contains("已加") || personal.contains("成功")
+        if (!hasPendingTask && !hasIncompleteProgress && completed) {
             currentBagParticipationClicked = true
             state = FsmState.SCAN_FUDAI_ICON
             if (!performedTaskActionInCurrentDetail) {
@@ -1294,6 +1352,10 @@ class FudaiEngine(
         }
         if (hasPendingTask || hasIncompleteProgress) {
             // Continue into the task-action phase below.
+        }
+        if (shoppingDetail && automaticTaskSteps >= 5) {
+            skipCurrentDetail("[购物粉丝团] 已尝试5步，未确认参与成功")
+            return
         }
         if (!currentBagParticipationClicked && automaticTaskSteps >= 5 && performedTaskActionInCurrentDetail) {
             currentBagParticipationClicked = true
@@ -1327,7 +1389,7 @@ class FudaiEngine(
             return
         }
         if (!isSecondPass) {
-            val shoppingFanTask = isShoppingFanClubTask(all)
+            val shoppingFanTask = FudaiRules.shoppingTask(all)
             val unavailable = arrayOf(
                 "请先加入粉丝团", "加入粉丝团后",
                 "粉丝团等级不足", "粉丝等级不足",
@@ -1383,7 +1445,7 @@ class FudaiEngine(
             log.write("[第二遍识别] 第一遍已通过约束门槛；本轮全面忽略价格/时长限制，专心识别寻找下一动作按钮")
         }
 
-        val hasPendingTask = all.contains("未达成")
+        val hasPendingTask = all.contains("未达成") || all.contains("未完成") || (shoppingDetail && all.contains("未关注"))
         val hasIncompleteProgress = result.items.any { item ->
             val matcher = TASK_PROGRESS.matcher(item.text.replace(" ", ""))
             matcher.matches() && matcher.intGroup(1) < matcher.intGroup(2)
@@ -1395,7 +1457,7 @@ class FudaiEngine(
             log.write("[参与证据] 识别到“请勿离开直播间”；仅记录候选证据，等待任务动作及完成状态共同确认")
         }
         val watchRemainingSeconds = findWatchRemainingSeconds(result)
-        if (watchRemainingSeconds > 0) {
+        if (watchRemainingSeconds > 0 && !(shoppingDetail && (cachedShoppingFanAction || hasPendingTask))) {
             // 此类福袋里“还需看播 xx:xx”是任务完成后的状态提示，不是
             // 助手需要等待归零的开奖计时。真正的停留时间只取“xx:xx 后开奖”。
             performedTaskActionInCurrentDetail = true
@@ -1458,7 +1520,7 @@ class FudaiEngine(
             }
 
             detailNoActionFrames++
-            if (performedTaskActionInCurrentDetail && stayInRoomEvidenceSeen &&
+            if (!shoppingDetail && performedTaskActionInCurrentDetail && stayInRoomEvidenceSeen &&
                 !lastDetailHasPendingTask && detailNoActionFrames >= 3) {
                 currentBagParticipationClicked = true
                 state = FsmState.SCAN_FUDAI_ICON
@@ -1471,6 +1533,10 @@ class FudaiEngine(
                 return@performFudaiTaskActionByNode
             }
             if (detailNoActionFrames >= 5) {
+                if (shoppingDetail) {
+                    skipCurrentDetail("[购物粉丝团] 连续5帧未确认参与状态，停止重试")
+                    return@performFudaiTaskActionByNode
+                }
                 if (performedTaskActionInCurrentDetail) {
                     currentBagParticipationClicked = true
                     state = FsmState.SCAN_FUDAI_ICON
@@ -1489,11 +1555,7 @@ class FudaiEngine(
 
     private fun executeStrictCachedTaskAction(): Boolean {
         val rawLabel = cachedDetailAction.replace(" ", "")
-        val label = if (cachedShoppingFanAction &&
-            (rawLabel == "去完成" || rawLabel == "加入" ||
-                rawLabel.contains("加入购物粉丝团"))) {
-            "加入购物粉丝团"
-        } else fuzzyTaskAction(rawLabel) ?: return false
+        val label = if (cachedShoppingFanAction) rawLabel else fuzzyTaskAction(rawLabel) ?: return false
         if (cachedDetailActionX <= 0 || cachedDetailActionY <= 0) return false
 
         val x = cachedDetailActionX
@@ -1633,30 +1695,30 @@ class FudaiEngine(
 
     private fun rememberDetailAction(result: OfflineOcr.Result, offsetX: Int, offsetY: Int) {
         val all = result.text.replace(Regex("\\s+"), "")
-        val shoppingFanTask = isShoppingFanClubTask(all)
+        cachedDetailAction = ""
+        cachedShoppingFanAction = false
         val candidate = result.items.stream()
             .filter { item ->
                 val text = item.text.replace(" ", "")
+                if (FudaiRules.shoppingButton(text, all)) {
+                    return@filter result.items.none { line ->
+                        line.text.length > item.text.length && line.bounds.contains(item.bounds) &&
+                            (isNonActionButtonText(line.text) || line.text.contains("关注主播"))
+                    }
+                }
                 if (isNonActionButtonText(text) || isSafetyNoticeText(text)) return@filter false
                 text.contains("一键发表评论") || text.contains("参与抽奖") ||
                     text.contains("开始观看") || text.contains("去观看") ||
                 text.contains("立即观看") || text.contains("观看直播") ||
                 text.contains("看播任务") || text.contains("观看任务") ||
-                    text.contains("开始观看直播任务") ||
-                    (shoppingFanTask && (text == "去完成" || text == "去加入" ||
-                        text == "立即加入" || text == "加入" || text == "加入粉丝团" ||
-                        text.contains("加入购物粉丝团")))
+                    text.contains("开始观看直播任务") || text == "一键参与" || text == "免费参与"
             }
             .filter { item -> item.text.replace(" ", "") != lastAutomaticAction }
             .max(Comparator.comparingInt { item -> item.bounds.centerY() })
             .orElse(null)
         if (candidate == null) return
         cachedDetailAction = candidate.text.replace(" ", "")
-        cachedShoppingFanAction = shoppingFanTask &&
-            (cachedDetailAction == "去完成" || cachedDetailAction == "去加入" ||
-                cachedDetailAction == "立即加入" || cachedDetailAction == "加入" ||
-                cachedDetailAction == "加入粉丝团" ||
-                cachedDetailAction.contains("加入购物粉丝团"))
+        cachedShoppingFanAction = FudaiRules.shoppingButton(cachedDetailAction, all)
         cachedDetailActionX = offsetX + candidate.bounds.centerX()
         cachedDetailActionY = offsetY + candidate.bounds.centerY()
         log.write("[多帧按钮] 已缓存“${cachedDetailAction}”坐标，等待倒计时/任务状态确认")
@@ -1910,12 +1972,14 @@ class FudaiEngine(
             }
             val width = bitmap.width
             val height = bitmap.height
-            val bottom = Bitmap.createBitmap(bitmap, 0, (height * 0.80).toInt(), width, maxOf(1, (height * 0.20).toInt()))
+            val bottom = Bitmap.createBitmap(bitmap, 0, height / 4, width, height - height / 4)
             bitmap.recycle()
             ocr.recognize(bottom) { result ->
-                val text = result.text.replace(Regex("\\s+"), "")
+                val text = result.items.filter { it.bounds.centerY() > bottom.height - height / 5 }
+                    .joinToString("") { it.text.replace(" ", "") }
                 bottom.recycle()
                 if (!isActive(epoch)) return@recognize
+                if (dismissCoupon(result, ::waitForDrawResult)) return@recognize
                 val outsideLive = text.contains("首页") &&
                     (text.contains("朋友") || text.contains("消息") || text.contains("我"))
                 if (outsideLive) {
@@ -1948,6 +2012,7 @@ class FudaiEngine(
     private fun verifyDrawResult() {
         if (!running || !automationMode) return
         pulseWorkflow()
+        val epoch = engineEpoch
         host.requestScreenshot { bitmap ->
             if (bitmap == null) {
                 retryDrawResult("[开奖结果] 截图失败")
@@ -1981,6 +2046,12 @@ class FudaiEngine(
                 drawResultOverlayVisible = lost
                 center.recycle()
                 bitmap.recycle()
+                if (!isActive(epoch)) return@recognize
+                if (dismissCoupon(result, ::verifyDrawResult)) return@recognize
+                if (isCouponCard(result)) {
+                    retryDrawResult("[开奖结果] 领券弹窗遮挡")
+                    return@recognize
+                }
                 if (won) {
                     log.write("[开奖结果] 恭喜！识别到【中奖】记录！标题与内容：${trim(result.text, 160)}")
                     // The notification is deliberately queued before any claim UI
@@ -2099,7 +2170,7 @@ class FudaiEngine(
             ocr.recognize(bitmap) { result ->
                 bitmap.recycle()
                 val text = result.text.replace(Regex("\\s+"), "")
-                val hasPopup = text.contains("超级福袋") || text.contains("福袋任务") ||
+                val hasPopup = isCouponCard(result) || text.contains("超级福袋") || text.contains("福袋任务") ||
                     text.contains("福袋奖品") || text.contains("完成任务") || text.contains("抽取奖品") ||
                     text.contains("等待开奖") || text.contains("请勿离开") || text.contains("已达成") ||
                     text.contains("未达成") || text.contains("抖音支付") || text.contains("优惠券")
@@ -2151,6 +2222,8 @@ class FudaiEngine(
     }
 
     private fun switchToNextLive() {
+        shoppingRechecked = false
+        couponRetries = 0
         if (currentBagParticipationClicked) {
             log.write("[参与保护终极熔断] 误调 swipeToNextLive！但检测到本直播间任务已参与成功，强制取消上滑手势！安稳留存等待开奖")
             switchBusy = false

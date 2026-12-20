@@ -31,7 +31,6 @@ class SuperFudaiTemplateMatcher(context: Context) {
         private set
     var lastCenterY: Int = -1
         private set
-    private var lastPurpleRatio: Float = 0f
 
     init {
         var loaded = false
@@ -82,10 +81,35 @@ class SuperFudaiTemplateMatcher(context: Context) {
         ready = loaded
     }
 
+    // Only the bag and ribbon above the changing countdown are stable.
+    private val redTemplate = if (ready) runCatching {
+        val image = BitmapFactory.decodeResource(context.resources, R.drawable.super_fudai_red)
+        val rgba = Mat()
+        val rgb = Mat()
+        val mask = Mat()
+        try {
+            Utils.bitmapToMat(image, rgba)
+            val icon = rgba.submat(116, 174, 45, 141)
+            try {
+                Imgproc.cvtColor(icon, rgb, Imgproc.COLOR_RGBA2RGB)
+            } finally {
+                icon.release()
+            }
+            Core.inRange(rgb, Scalar(150.0, 0.0, 0.0), Scalar(255.0, 255.0, 255.0), mask)
+            rgb to mask
+        } catch (error: Throwable) {
+            rgb.release()
+            mask.release()
+            throw error
+        } finally {
+            image.recycle()
+            rgba.release()
+        }
+    }.onFailure { Log.e("FudaiOpenCV", "Red template failed", it) }.getOrNull() else null
+
     fun matches(screen: Bitmap, slot: Int): Boolean {
         lastScore = Float.MAX_VALUE
         lastCenterY = -1
-        lastPurpleRatio = 0f
         if (!ready || screen.isRecycled) return false
 
         val width = screen.width
@@ -117,63 +141,13 @@ class SuperFudaiTemplateMatcher(context: Context) {
                 purpleFast.release()
                 hsvFast.release()
             }
-            if (purplePixels < 5) return false
 
-            val targetWidths = intArrayOf(
-                52 * width / 1080, 60 * width / 1080,
-                68 * width / 1080, 76 * width / 1080,
-                84 * width / 1080, 94 * width / 1080, 106 * width / 1080
-            )
-            for (targetWidth in targetWidths) {
-                if (targetWidth < 20 || targetWidth >= roiRgb.cols()) continue
-                val targetHeight = maxOf(1, Math.round(targetWidth * templateRgb!!.rows() / templateRgb.cols().toFloat()))
-                if (targetHeight >= roiRgb.rows()) continue
 
-                val scaled = Mat()
-                val mask = Mat()
-                val result = Mat()
-                try {
-                    Imgproc.resize(templateRgb, scaled, Size(targetWidth.toDouble(), targetHeight.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-                    Imgproc.resize(templateMask, mask, Size(targetWidth.toDouble(), targetHeight.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
-                    result.create(roiRgb.rows() - targetHeight + 1, roiRgb.cols() - targetWidth + 1, CvType.CV_32FC1)
-                    Imgproc.matchTemplate(roiRgb, scaled, result, Imgproc.TM_SQDIFF_NORMED, mask)
-                    val extrema = Core.minMaxLoc(result)
-                    if (!extrema.minVal.isFinite()) continue
-                    val distance = (extrema.minVal * 100.0).toFloat()
-                    if (distance < lastScore) {
-                        val matchX = extrema.minLoc.x.toInt()
-                        val matchY = extrema.minLoc.y.toInt()
-                        val matched = roiRgb.submat(matchY, matchY + targetHeight, matchX, matchX + targetWidth)
-                        val hsv = Mat()
-                        val purple = Mat()
-                        val red1 = Mat()
-                        val red2 = Mat()
-                        try {
-                            Imgproc.cvtColor(matched, hsv, Imgproc.COLOR_RGB2HSV)
-                            Core.inRange(hsv, Scalar(118.0, 35.0, 35.0), Scalar(172.0, 255.0, 255.0), purple)
-                            Core.inRange(hsv, Scalar(0.0, 60.0, 60.0), Scalar(12.0, 255.0, 255.0), red1)
-                            Core.inRange(hsv, Scalar(168.0, 60.0, 60.0), Scalar(180.0, 255.0, 255.0), red2)
-                            val pCount = Core.countNonZero(purple)
-                            val rCount = Core.countNonZero(red1) + Core.countNonZero(red2)
-                            if (pCount >= 8 && rCount < pCount * 1.5f) {
-                                lastScore = distance
-                                lastCenterY = roiTop + extrema.minLoc.y.toInt() + targetHeight / 2
-                                lastPurpleRatio = pCount.toFloat() / (targetWidth * targetHeight).toFloat()
-                            }
-                        } finally {
-                            purple.release()
-                            red1.release()
-                            red2.release()
-                            hsv.release()
-                            matched.release()
-                        }
-                    }
-                } finally {
-                    scaled.release()
-                    mask.release()
-                    result.release()
-                }
+            if (purplePixels >= 5) {
+                search(roiRgb, roiTop, width, templateRgb!!, templateMask!!, false)
             }
+            val red = redTemplate
+            if (red != null) search(roiRgb, roiTop, width, red.first, red.second, true)
         } catch (error: Throwable) {
             Log.e("FudaiOpenCV", "OpenCV template matching failed", error)
             lastScore = Float.MAX_VALUE
@@ -183,7 +157,7 @@ class SuperFudaiTemplateMatcher(context: Context) {
             roiRgb.release()
             crop.recycle()
         }
-        if (lastScore > MATCH_MAX_DISTANCE || lastPurpleRatio < MIN_PURPLE_RATIO) {
+        if (lastScore > MATCH_MAX_DISTANCE) {
             lastScore = Float.MAX_VALUE
             lastCenterY = -1
             return false
@@ -191,7 +165,72 @@ class SuperFudaiTemplateMatcher(context: Context) {
         return true
     }
 
+    private fun search(roiRgb: Mat, roiTop: Int, width: Int, templateRgb: Mat, templateMask: Mat, redStyle: Boolean) {
+        val targetWidths = intArrayOf(
+            52 * width / 1080, 60 * width / 1080,
+            68 * width / 1080, 76 * width / 1080,
+            84 * width / 1080, 94 * width / 1080, 106 * width / 1080
+        )
+        for (targetWidth in targetWidths) {
+            if (targetWidth < 20 || targetWidth >= roiRgb.cols()) continue
+            val targetHeight = maxOf(1, Math.round(targetWidth * templateRgb.rows() / templateRgb.cols().toFloat()))
+            if (targetHeight >= roiRgb.rows()) continue
+
+            val scaled = Mat()
+            val mask = Mat()
+            val result = Mat()
+            try {
+                Imgproc.resize(templateRgb, scaled, Size(targetWidth.toDouble(), targetHeight.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                Imgproc.resize(templateMask, mask, Size(targetWidth.toDouble(), targetHeight.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
+                result.create(roiRgb.rows() - targetHeight + 1, roiRgb.cols() - targetWidth + 1, CvType.CV_32FC1)
+                Imgproc.matchTemplate(roiRgb, scaled, result, Imgproc.TM_SQDIFF_NORMED, mask)
+                val extrema = Core.minMaxLoc(result)
+                if (!extrema.minVal.isFinite()) continue
+                val distance = (extrema.minVal * 100.0).toFloat()
+                if (distance < lastScore) {
+                    val matchX = extrema.minLoc.x.toInt()
+                    val matchY = extrema.minLoc.y.toInt()
+                    val matched = roiRgb.submat(matchY, matchY + targetHeight, matchX, matchX + targetWidth)
+                    val hsv = Mat()
+                    val purple = Mat()
+                    val red1 = Mat()
+                    val red2 = Mat()
+                    try {
+                        Imgproc.cvtColor(matched, hsv, Imgproc.COLOR_RGB2HSV)
+                        Core.inRange(hsv, Scalar(118.0, 35.0, 35.0), Scalar(172.0, 255.0, 255.0), purple)
+                        Core.inRange(hsv, Scalar(0.0, 60.0, 60.0), Scalar(12.0, 255.0, 255.0), red1)
+                        Core.inRange(hsv, Scalar(168.0, 60.0, 60.0), Scalar(180.0, 255.0, 255.0), red2)
+                        val pCount = Core.countNonZero(purple)
+                        val rCount = Core.countNonZero(red1) + Core.countNonZero(red2)
+                        val area = targetWidth * targetHeight
+                        val valid = if (redStyle) {
+                            distance <= 7f && rCount > area * 0.35f
+                        } else {
+                            pCount >= area * MIN_PURPLE_RATIO && rCount < pCount * 1.5f
+                        }
+                        if (valid) {
+                            lastScore = distance
+                            lastCenterY = roiTop + extrema.minLoc.y.toInt() + targetHeight / 2
+                        }
+                    } finally {
+                        purple.release()
+                        red1.release()
+                        red2.release()
+                        hsv.release()
+                        matched.release()
+                    }
+                }
+            } finally {
+                scaled.release()
+                mask.release()
+                result.release()
+            }
+        }
+    }
+
     fun close() {
+        redTemplate?.first?.release()
+        redTemplate?.second?.release()
         templateRgb?.release()
         templateMask?.release()
     }

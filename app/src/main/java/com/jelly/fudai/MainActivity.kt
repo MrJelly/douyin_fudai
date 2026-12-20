@@ -13,6 +13,7 @@ import android.widget.*
 
 class MainActivity : Activity() {
     private lateinit var status: TextView
+    private lateinit var updater: AppUpdater
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -25,7 +26,8 @@ class MainActivity : Activity() {
         }
 
         root.addView(text("抖音福袋助手", 27f, Color.rgb(74, 222, 232)), wide())
-        root.addView(text("安卓端自动化工具", 14f, Color.LTGRAY), wide())
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        root.addView(text("安卓端自动化工具  ·  v$version", 14f, Color.LTGRAY), wide())
         status = text("", 16f, Color.WHITE)
         status.setPadding(0, 30, 0, 30)
         root.addView(status, wide())
@@ -61,14 +63,31 @@ class MainActivity : Activity() {
                 }
             }
         })
-        setContentView(root)
+        val check = button("检查更新")
+        root.addView(check)
+        setContentView(ScrollView(this).apply {
+            isFillViewport = true
+            addView(root)
+        })
+        updater = AppUpdater(this, check)
         updateStatus()
     }
 
     override fun onResume() {
         super.onResume()
+        updater.onResume()
         if (isAccessibilityEnabled()) AccessibilityRecoveryService.start(this)
         if (::status.isInitialized) updateStatus()
+    }
+
+    override fun onPause() {
+        updater.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        updater.close()
+        super.onDestroy()
     }
 
     private fun updateStatus() {

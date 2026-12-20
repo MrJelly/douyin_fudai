@@ -785,9 +785,7 @@ class FudaiAccessibilityService : AccessibilityService(), FudaiEngine.Host {
             }
             collect(root)
             val pageText = allVisibleText.toString()
-            val shoppingFanTask = pageText.contains("购物粉丝团") || pageText.contains("购物粉丝") ||
-                pageText.contains("加入购物") || pageText.contains("加人购物") ||
-                pageText.contains("店铺粉丝团")
+            val shoppingFanTask = FudaiRules.shoppingTask(pageText)
             fun collectActions(node: AccessibilityNodeInfo?) {
                 if (node == null || !node.isVisibleToUser) return
                 val label = textOf(node).replace(" ", "")
@@ -796,9 +794,7 @@ class FudaiAccessibilityService : AccessibilityService(), FudaiEngine.Host {
                     label == "立即观看" || label == "去观看" ||
                     label.contains("参与抽奖") || label.contains("一键参与") ||
                     label == "免费参与" || label == "立即参与" ||
-                    (shoppingFanTask && (label == "去完成" || label == "去加入" ||
-                        label == "立即加入" || label == "加入" || label == "加入粉丝团" ||
-                        label.contains("加入购物粉丝团")))
+                    FudaiRules.shoppingButton(label, pageText)
                 if (exactAction && label.length <= 30 && node.isEnabled) {
                     candidates += node
                 }
